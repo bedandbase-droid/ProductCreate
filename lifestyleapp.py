@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import os
 import re
 import uuid
@@ -41,12 +42,13 @@ STYLES = {
     "Auto-match the furniture": "Choose the room styling that best complements the uploaded furniture.",
     "Bright Scandinavian": "Light oak, warm whites, restrained natural textures and an airy Scandinavian mood.",
     "Cozy Contemporary": "Warm neutral tones, soft layered textures and relaxed contemporary decor.",
-    "Modern Minimalist": "Clean architectural lines, calm neutral colours and carefully selected minimal decor.",
+    "Modern Minimalist": "A serene, deliberately sparse interior with clean architectural lines, flat uncluttered surfaces, calm neutral colours, simple forms and only a few carefully selected decor pieces. Do not use a city-skyline penthouse treatment.",
+    "Art Deco": "A sophisticated Art Deco interior with strong geometric forms, stepped or sunburst details, fluted surfaces, polished brass or gold accents, dark timber, marble and rich jewel-tone highlights. Keep it elegant and contemporary rather than theatrical.",
     "Industrial Loft": "Exposed brick or concrete, large windows, dark metal accents and softened industrial details.",
     "Luxury Lodge": "High ceilings, natural timber and stone, open views and refined lodge styling.",
     "Coastal Holiday Home": "Whitewashed or light floors, breezy textures, open doors and subtle coastal character.",
     "Modern South African": "Warm contemporary South African home styling with natural materials and generous light.",
-    "Urban Apartment": "A realistic, well-designed compact apartment with space-conscious decor.",
+    "Urban Penthouse Apartment": "A sophisticated luxury penthouse apartment with floor-to-ceiling windows overlooking a clear city skyline, sleek modern finishes, polished stone, refined metal accents, generous proportions and abundant natural daylight. The result must feel premium and aspirational, not compact or minimalist.",
     "Student Living": "Bright, practical and affordable student accommodation with uncluttered styling.",
     "Boutique Hotel": "Layered, sophisticated boutique-hotel decor with premium but believable finishes.",
     "Classic Elegant": "Timeless proportions, elegant detailing and a sophisticated neutral palette.",
@@ -78,6 +80,29 @@ def get_secret(name, default=""):
         return default
 
 
+def get_drive_config():
+    """Read optional Google Drive settings on the main Streamlit thread."""
+    folder_id = get_secret("GOOGLE_DRIVE_FOLDER_ID")
+    service_account_info = None
+
+    try:
+        if "google_service_account" in st.secrets:
+            service_account_info = dict(st.secrets["google_service_account"])
+        else:
+            raw_json = get_secret("GOOGLE_SERVICE_ACCOUNT_JSON")
+            if raw_json:
+                service_account_info = json.loads(raw_json)
+    except Exception:
+        service_account_info = None
+
+    if folder_id and service_account_info:
+        return {
+            "folder_id": folder_id,
+            "service_account_info": service_account_info,
+        }
+    return None
+
+
 def uploaded_bytes(upload):
     upload.seek(0)
     data = upload.read()
@@ -85,7 +110,7 @@ def uploaded_bytes(upload):
     return data
 
 
-def build_prompt(product_name, room, style, camera, extra_instruction, image_count):
+def build_prompt(product_name, product_colour, room, style, camera, extra_instruction, image_count):
     references = "The first uploaded image is the hero product."
     if image_count > 1:
         references += (
@@ -97,6 +122,7 @@ def build_prompt(product_name, room, style, camera, extra_instruction, image_cou
 Create one photorealistic furniture lifestyle image for That Couch Place.
 
 PRODUCT: {product_name or 'Use the uploaded furniture as the product reference.'}
+PRODUCT COLOUR: {product_colour or 'Preserve the exact colour shown in the uploaded reference.'}
 ROOM: {room} — {ROOMS[room]}
 STYLE: {style} — {STYLES[style]}
 CAMERA: {CAMERAS[camera]}
@@ -105,6 +131,7 @@ REFERENCE IMAGE RULES:
 - {references}
 - Preserve the exact identity and construction of every uploaded furniture piece.
 - Preserve shape, proportions, dimensions, upholstery colour and texture, seams, cushions, buttons, studs, arms, legs, headboard panels, table bases and all other distinguishing details.
+- The stated product colour is naming information and a preservation check. Do not recolour the uploaded furniture.
 - Do not redesign, simplify, duplicate, merge or substitute any uploaded product.
 - You have creative freedom over the room architecture, decor and secondary accessories only.
 - Arrange the supplied pieces naturally together, with believable scale and perspective.
@@ -127,7 +154,31 @@ def job_executor():
     return ThreadPoolExecutor(max_workers=2, thread_name_prefix="lifestyle")
 
 
-def generate_image(api_key, prompt, reference_images, size, quality):
+def save_to_google_drive(image_bytes, filename, drive_config):
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaIoBaseUpload
+
+    credentials = service_account.Credentials.from_service_account_info(
+        drive_config["service_account_info"],
+        scopes=["https://www.googleapis.com/auth/drive.file"],
+    )
+    drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    media = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/png", resumable=False)
+    created = (
+        drive.files()
+        .create(
+            body={"name": filename, "parents": [drive_config["folder_id"]]},
+            media_body=media,
+            fields="id,name,webViewLink",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+    return created
+
+
+def generate_image(api_key, prompt, reference_images, size, quality, filename, drive_config):
     client = OpenAI(api_key=api_key)
     files = []
     for index, item in enumerate(reference_images, start=1):
@@ -147,12 +198,30 @@ def generate_image(api_key, prompt, reference_images, size, quality):
 
     result = response.data[0]
     if getattr(result, "b64_json", None):
-        return base64.b64decode(result.b64_json)
-    if getattr(result, "url", None):
+        image_bytes = base64.b64decode(result.b64_json)
+    elif getattr(result, "url", None):
         download = requests.get(result.url, timeout=90)
         download.raise_for_status()
-        return download.content
-    raise RuntimeError("OpenAI returned no image data.")
+        image_bytes = download.content
+    else:
+        raise RuntimeError("OpenAI returned no image data.")
+
+    drive_file = None
+    drive_error = None
+    if drive_config:
+        try:
+            # Save before returning the image to the browser so a dropped
+            # connection does not lose an otherwise completed generation.
+            drive_file = save_to_google_drive(image_bytes, filename, drive_config)
+        except Exception as error:
+            drive_error = str(error)
+
+    return {
+        "image": image_bytes,
+        "filename": filename,
+        "drive_file": drive_file,
+        "drive_error": drive_error,
+    }
 
 
 if "lifestyle_jobs" not in st.session_state:
@@ -172,8 +241,13 @@ with st.sidebar:
         help="Add OPENAI_API_KEY to Streamlit Secrets to avoid entering it each time.",
     )
     api_key = manual_api_key or stored_api_key
+    drive_config = get_drive_config()
     st.divider()
     st.write("Generation runs in the background. You can prepare and submit another scene while an earlier job continues.")
+    if drive_config:
+        st.success("Automatic Google Drive saving is configured.")
+    else:
+        st.warning("Google Drive auto-save is not configured yet. Images must be downloaded manually.")
 
 
 left, right = st.columns([1.05, 1], gap="large")
@@ -181,6 +255,7 @@ left, right = st.columns([1.05, 1], gap="large")
 with left:
     st.subheader("1. Furniture")
     product_name = st.text_input("Product or collection name", placeholder="Example: Oasis Serenity Dining Set")
+    product_colour = st.text_input("Product colour", placeholder="Example: Cream Beige")
     hero = st.file_uploader("Main furniture image (required)", type=["jpg", "jpeg", "png", "webp"], key="hero")
     supporting_1 = st.file_uploader("Second furniture piece (optional)", type=["jpg", "jpeg", "png", "webp"], key="support1")
     supporting_2 = st.file_uploader("Third furniture piece (optional)", type=["jpg", "jpeg", "png", "webp"], key="support2")
@@ -222,14 +297,38 @@ with right:
         else:
             uploads = [item for item in (hero, supporting_1, supporting_2) if item]
             references = [{"name": item.name, "data": uploaded_bytes(item)} for item in uploads]
-            prompt = build_prompt(product_name, room, style, camera, extra_instruction, len(references))
+            prompt = build_prompt(
+                product_name,
+                product_colour,
+                room,
+                style,
+                camera,
+                extra_instruction,
+                len(references),
+            )
             job_id = uuid.uuid4().hex[:8]
-            future = job_executor().submit(generate_image, api_key, prompt, references, size, quality)
+            filename_base = "-".join(
+                slugify(part)
+                for part in (product_name, product_colour)
+                if part and part.strip()
+            )
+            filename = f"{filename_base or 'lifestyle-image'}.png"
+            future = job_executor().submit(
+                generate_image,
+                api_key,
+                prompt,
+                references,
+                size,
+                quality,
+                filename,
+                drive_config,
+            )
             st.session_state.lifestyle_jobs.insert(
                 0,
                 {
                     "id": job_id,
-                    "name": product_name or "Lifestyle image",
+                    "name": " — ".join(part for part in (product_name, product_colour) if part) or "Lifestyle image",
+                    "filename": filename,
                     "created": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                     "prompt": prompt,
                     "future": future,
@@ -254,7 +353,11 @@ def show_jobs():
         future = job.get("future")
         if job["status"] == "running" and future.done():
             try:
-                job["image"] = future.result()
+                result = future.result()
+                job["image"] = result["image"]
+                job["filename"] = result["filename"]
+                job["drive_file"] = result["drive_file"]
+                job["drive_error"] = result["drive_error"]
                 job["status"] = "complete"
             except Exception as error:
                 job["error"] = str(error)
@@ -271,10 +374,22 @@ def show_jobs():
                 st.download_button(
                     "Download image",
                     job["image"],
-                    file_name=f"{slugify(job['name'])}-{job['id']}.png",
+                    file_name=job["filename"],
                     mime="image/png",
                     key=f"download-{job['id']}",
                 )
+                if job.get("drive_file"):
+                    drive_name = job["drive_file"].get("name", job["filename"])
+                    drive_link = job["drive_file"].get("webViewLink")
+                    if drive_link:
+                        st.success(f"Automatically saved to Google Drive: [{drive_name}]({drive_link})")
+                    else:
+                        st.success(f"Automatically saved to Google Drive: {drive_name}")
+                elif job.get("drive_error"):
+                    st.warning(
+                        "The image was generated, but Google Drive saving failed. "
+                        f"Download it now. Drive error: {job['drive_error']}"
+                    )
             else:
                 status_col.error("Failed")
                 st.error(job.get("error", "The image request failed."))
