@@ -150,12 +150,70 @@ def get_automated_shopify_token(shop_url, api_key, api_secret):
     except Exception:
         return None
 
+# Verified public catalogue measurements; never infer an overall footprint or seat height.
+F611_PRESET = "Modern Grey Outdoor Lounge Set (F611)"
+F611_SPECS_MM = (
+    ("Two-seater sofa", "1,180 × 730 × 755", "W × D × H"),
+    ("Armchair (each)", "610 × 730 × 755", "W × D × H"),
+    ("Coffee table", "940 × 460 × 380", "L × W × H"),
+)
+
+
+def build_f611_listing():
+    dimensions = "".join(
+        f"<li>{component}: {size} mm ({orientation})</li>"
+        for component, size, orientation in F611_SPECS_MM
+    )
+    return {
+        "title": "Modern Grey Outdoor Lounge Set",
+        "handle": "modern-grey-outdoor-lounge-set",
+        "meta_title": "Modern Grey 4-Piece Outdoor Lounge Set",
+        "meta_description": (
+            "Shop the Modern Grey Outdoor Lounge Set: a four-piece patio set with a "
+            "charcoal steel frame, grey cushions, a two-seater sofa, two chairs and a coffee table."
+        ),
+        "body_html": (
+            "<p>A modern four-piece patio set with a charcoal steel frame, grey cushions "
+            "and wood-look armrests. Includes a two-seater sofa, two armchairs and a "
+            "rectangular coffee table.</p>"
+            f"<h3>Dimensions</h3><ul>{dimensions}</ul>"
+            "<p>Supplied flat-packed. Assembly is required.</p>"
+        ),
+        "tags": ["Outdoor Furniture", "Outdoor Lounge Set", "Patio Furniture",
+                 "4-Seater", "Grey", "Steel Frame"],
+    }
+
+
+def dimension_instructions(allow_estimates):
+    if allow_estimates:
+        return (
+            "Use the supplied measurements exactly. If a size is missing, omit it "
+            "from all customer-facing fields. You may list an estimate separately "
+            "under dimension_estimates for internal review only."
+        )
+    return (
+        "Use only explicitly supplied measurements. Omit unknown sizes from all "
+        "outputs. Never infer dimensions, seat height or overall footprint."
+    )
+
+
 # ====================== MAIN FACTORY UI LAYOUT ======================
 col1, col2 = st.columns([1, 1.2])
 
 with col1:
     st.header("1. Product Configuration")
-    product_base_name = st.text_input("Product Base Name")
+    verified_preset = st.selectbox(
+        "Verified product preset",
+        ["None (custom product)", F611_PRESET],
+        help="A preset uses verified specifications and skips AI-generated copy.",
+    )
+    use_f611 = verified_preset == F611_PRESET
+    product_base_name = st.text_input("Product Base Name", disabled=use_f611)
+    if use_f611:
+        st.caption(
+            "Uses the verified F611 component measurements. "
+            "[Source dimensions](https://www.prestigehome.co.za/product-page/solace-4-piece-patio-lounge-set)"
+        )
     
     st.subheader("Collections")
     # Allow multi-select of collections; map labels back to collection dicts
@@ -227,7 +285,10 @@ with col1:
         st.image(Image.open(uploaded_image), caption="Uploaded product image", width=400)
 
     st.subheader("📏 Dimensions")
-    use_ai_dimensions = st.toggle("Let Gemini auto-fill missing dimensions", value=True)
+    use_ai_dimensions = st.toggle(
+        "Show estimates for missing dimensions (internal review only)", value=False,
+        disabled=use_f611,
+    )
     
     with st.expander("Enter Known Dimensions (mm)", expanded=True):
         col_a, col_b = st.columns(2)
@@ -285,7 +346,16 @@ with col2:
         shopify_api_secret = manual_shopify_api_secret
 
     if st.button("✨ Generate Complete Shopify-Ready Product", type="primary"):
-        if not gemini_key:
+        if use_f611:
+            product_data = build_f611_listing()
+            st.session_state["generated_product"] = product_data
+            st.session_state["google_category"] = "Home & Garden > Furniture > Outdoor Furniture > Seating"
+            st.success("Verified F611 listing ready for review.")
+            st.subheader("Meta Description")
+            st.info(product_data["meta_description"])
+            st.subheader("HTML Body Blueprint Preview")
+            st.markdown(product_data["body_html"])
+        elif not gemini_key:
             st.error("Gemini API Key is required")
         elif not fabric_selections:
             st.error("Please select at least one fabric and color choice.")
@@ -316,8 +386,7 @@ with col2:
                     Image Reference: {image_note}
 
                     SIZE ENFORCEMENT & SA MARKET COMPLIANCE:
-                    If use_ai_dimensions is True, check all fields. If any dimensions parameters above are blank, evaluate the item archetype, calculate standard industry specifications, and output a compliant set of alternative measurements based on the product category.
-                    Note: For South African bedding layouts, explicitly map the standard 3/4 bed base size (1070mm wide) alongside conventional dimensions metrics.
+                    {dimension_instructions(use_ai_dimensions)}
 
                     META DESCRIPTION REQUIREMENTS:
                     - Keep meta_description between 150-160 characters (critical for SEO)
@@ -327,7 +396,9 @@ with col2:
                     - Make it persuasive and click-worthy for search results
                     Example format: "Premium [Product] in [Fabric]. [Key Feature]. [Benefit/Comfort]. Shop [Collection] for luxury [adjective] comfort."
 
-                    Return ONLY a clean, valid JSON dictionary with these exact keys. Do not wrap in markdown code fences:
+                    Return a clean, valid JSON object with the fields below. Add the optional
+                    dimension_estimates array only if internal estimates were requested.
+                    Do not wrap in Markdown code fences:
                     {{"title": "...", "handle": "...", "meta_title": "...", "meta_description": "...", "body_html": "...", "tags": ["tag1","tag2"]}}
                     """
 
@@ -352,6 +423,10 @@ with col2:
                     st.info(f"{meta_desc} ({char_count} characters)")
                     st.subheader("HTML Body Blueprint Preview")
                     st.markdown(product_data.get("body_html", "No content"))
+                    if use_ai_dimensions and isinstance(product_data.get("dimension_estimates"), list):
+                        st.caption("Unverified estimates for review only. Not sent to Shopify.")
+                        for estimate in product_data["dimension_estimates"]:
+                            st.text(str(estimate))
 
                 except Exception as e:
                     st.error(f"Generation Engine Runtime Error: {str(e)}")
@@ -410,7 +485,7 @@ with col2:
                         resp = requests.post(api_url, json=shopify_payload, headers=headers)
 
                         if resp.status_code == 201:
-                            st.success(f"🎉 Success! '{product_base_name}' text listing has been pushed straight to your Shopify store dashboard as a Draft!")
+                            st.success(f"🎉 Success! '{product_data.get('title')}' was pushed to Shopify as a draft.")
                             st.success(f"Meta Description: {product_data.get('meta_description', 'N/A')}")
                             st.success(f"Google Category: {google_cat}")
                             if collection_titles:
